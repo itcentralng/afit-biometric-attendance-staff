@@ -24,9 +24,11 @@ from config import API_URL
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 FINGERPRINT_SYNC_INTERVAL_SECONDS = 300
 MAX_TEMPLATES_PER_BATCH = 50
+DEVICE_ERROR_REPORT_COOLDOWN_SECONDS = 300
 _last_fingerprint_sync = time.monotonic()
 _loaded_template_batch = None
 _loaded_template_paths = ()
+_last_device_error_reports = {}
 
 
 def getserial():
@@ -41,6 +43,45 @@ def getserial():
         except:
             cpuserial = "ERROR000000000"
         return cpuserial
+
+
+def report_device_error(message, category='device'):
+    now = time.monotonic()
+    last_reported = _last_device_error_reports.get(category, 0)
+    if now - last_reported < DEVICE_ERROR_REPORT_COOLDOWN_SECONDS:
+        return False
+    _last_device_error_reports[category] = now
+
+    details = str(message).strip()[:3000]
+    print(f'Device error: {details}')
+    try:
+        response = requests.post(
+            f'{API_URL}/biometric/report-error',
+            json={'message': details},
+            headers={
+                'Authorization': getserial(),
+                'Content-Type': 'application/json',
+            },
+            timeout=(5, 15),
+        )
+        response.raise_for_status()
+    except requests.RequestException as error:
+        print(f'Unable to forward device error to Slack admins: {error}')
+        return False
+
+    try:
+        payload = response.json()
+    except ValueError as error:
+        print(f'Device error report endpoint returned invalid JSON: {error}')
+        return False
+
+    if not isinstance(payload, dict) or not payload.get('received'):
+        print(f'Device error report was not accepted: {response.text[:1000]}')
+        return False
+    if not payload.get('notified'):
+        print('Device error was logged by the API but Slack admins were not notified.')
+        return False
+    return True
 
 
 def fetch_fingerprints():
@@ -61,6 +102,11 @@ def fetch_fingerprints():
             print(
                 f"Unable to download fingerprint templates: HTTP "
                 f"{response.status_code}: {body}"
+            )
+            report_device_error(
+                f'Fingerprint template download returned HTTP '
+                f'{response.status_code}: {body}',
+                category='template-download',
             )
             return False
 
@@ -101,9 +147,17 @@ def fetch_fingerprints():
         return True
     except requests.RequestException as error:
         print(f"Unable to download fingerprint templates: {error}")
+        report_device_error(
+            f'Fingerprint template download failed: {error}',
+            category='template-download',
+        )
         return False
     except (OSError, RuntimeError, zipfile.BadZipFile) as error:
         print(f"Unable to extract fingerprint templates: {error}")
+        report_device_error(
+            f'Fingerprint template extraction failed: {error}',
+            category='template-extraction',
+        )
         return False
     finally:
         if response is not None:
@@ -171,10 +225,22 @@ def find_fingerprint_match():
                 first_batch = batches[0] if batches else []
                 load_template_batch(0, first_batch)
 
-        if finger.get_image() == adafruit_fingerprint.OK:
+        image_status = finger.get_image()
+        if image_status == adafruit_fingerprint.OK:
             break
+        if image_status != adafruit_fingerprint.NOFINGER:
+            report_device_error(
+                f'Fingerprint sensor image capture failed with status {image_status}',
+                category='sensor-image-capture',
+            )
     print("Templating...")
-    if finger.image_2_tz(1) != adafruit_fingerprint.OK:
+    template_status = finger.image_2_tz(1)
+    if template_status != adafruit_fingerprint.OK:
+        report_device_error(
+            f'Fingerprint image could not be converted to a template '
+            f'(status {template_status})',
+            category='sensor-template-conversion',
+        )
         return False
 
     if not batches:
@@ -241,15 +307,52 @@ def submit_attendance(fingerprint):
             'Content-Type': 'application/json',
             'Authorization': getserial()
         }
-        # Make a GET request to the Flask endpoint
-        response = requests.post(url, json=payload, headers=headers)
-        if response.json().get('success'):
-            print('success')
-        else:
-            print('failed')
-            print(response.json())
-    except Exception as e:
-        print(e)
+        response = requests.post(
+            url,
+            json=payload,
+            headers=headers,
+            timeout=(5, 15),
+        )
+    except requests.RequestException as error:
+        report_device_error(
+            f'Unable to submit attendance for {fingerprint}: {error}',
+            category='attendance-submit',
+        )
+        return
+
+    if not response.ok:
+        report_device_error(
+            f'Attendance API returned HTTP {response.status_code} for '
+            f'{fingerprint}: {response.text[:2000]}',
+            category='attendance-submit',
+        )
+        return
+
+    try:
+        result = response.json()
+    except ValueError as error:
+        report_device_error(
+            f'Attendance API returned invalid JSON for {fingerprint}: '
+            f'{response.text[:1000]} ({error})',
+            category='attendance-submit',
+        )
+        return
+
+    if not isinstance(result, dict):
+        report_device_error(
+            f'Attendance API returned an unexpected response for {fingerprint}: '
+            f'{response.text[:1000]}',
+            category='attendance-submit',
+        )
+        return
+
+    if result.get('success'):
+        print(f'Attendance submitted for {fingerprint}.')
+    else:
+        report_device_error(
+            f'Attendance API rejected {fingerprint}: {result}',
+            category='attendance-submit',
+        )
 
 fetch_fingerprints()
 _last_fingerprint_sync = time.monotonic()
@@ -257,5 +360,15 @@ while True:
     try:
         find_fingerprint_match()
     except (RuntimeError, OSError) as error:
-        print(f'Fingerprint sensor communication error: {error}')
-        reset_fingerprint_connection()
+        report_device_error(
+            f'Fingerprint sensor communication error: {error}',
+            category='sensor-communication',
+        )
+        try:
+            reset_fingerprint_connection()
+        except (RuntimeError, OSError) as reset_error:
+            report_device_error(
+                f'Unable to reset fingerprint sensor connection: {reset_error}',
+                category='sensor-reset',
+            )
+            time.sleep(5)
