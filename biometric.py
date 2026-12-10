@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: 2021 ladyada for Adafruit Industries
 # SPDX-License-Identifier: MIT
 
-import os
-import shutil
 import requests
 from io import BytesIO
 import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import threading
 
@@ -20,6 +20,8 @@ uart = serial.Serial("/dev/ttyS0", baudrate=57600, timeout=1)
 finger = adafruit_fingerprint.Adafruit_Fingerprint(uart)
 
 from config import API_URL
+
+TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
 
 def getserial():
@@ -36,42 +38,55 @@ def getserial():
         return cpuserial
 
 
-def delete_directory(directory):
-    try:
-        # Delete the entire directory and its contents
-        shutil.rmtree(directory)
-    except Exception as e:
-        pass
-
-
 def fetch_fingerprints():
+    url = f'{API_URL}/biometric/fetch/staff'
     try:
-        folder = "templates"
-        delete_directory(folder)
-        # API URL
-        url = f'{API_URL}/biometric/fetch/staff'
+        response = requests.get(
+            url,
+            headers={'Authorization': getserial()},
+            timeout=(5, 30),
+        )
+    except requests.RequestException as error:
+        print(f"Unable to download fingerprint templates: {error}")
+        return False
 
-        # Make a GET request to the Flask endpoint
-        response = requests.get(url, headers={'Authorization':getserial()})
+    if response.status_code != 200:
+        print(
+            f"Unable to download fingerprint templates: HTTP "
+            f"{response.status_code}: {response.text}"
+        )
+        return False
 
-        # Check if the request was successful (status code 200)
-        if response.status_code == 200:
-            # Create a BytesIO object from the response content
-            zip_buffer = BytesIO(response.content)
+    try:
+        with zipfile.ZipFile(BytesIO(response.content), 'r') as zip_file:
+            template_entries = [
+                entry for entry in zip_file.infolist()
+                if not entry.is_dir()
+                and entry.filename.endswith('.dat')
+                and Path(entry.filename).name == entry.filename
+            ]
+            if not template_entries:
+                print("The API returned no fingerprint templates.")
+                return False
 
-            # Create a ZipFile object
-            with zipfile.ZipFile(zip_buffer, 'r') as zip_file:
-                # Specify the directory where you want to extract the files
-                os.makedirs(folder, exist_ok=True)
+            with TemporaryDirectory(dir=TEMPLATES_DIR.parent) as temporary_dir:
+                staging_dir = Path(temporary_dir)
+                for entry in template_entries:
+                    (staging_dir / entry.filename).write_bytes(zip_file.read(entry))
 
-                # Extract all files to the specified directory
-                zip_file.extractall(folder)
+                TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+                template_names = {entry.filename for entry in template_entries}
+                for staged_file in staging_dir.iterdir():
+                    staged_file.replace(TEMPLATES_DIR / staged_file.name)
+                for existing_file in TEMPLATES_DIR.glob('*.dat'):
+                    if existing_file.name not in template_names:
+                        existing_file.unlink()
 
-        else:
-            print(f"Error: {response.status_code}")
-    except Exception as e:
-        print(e)
-        fetch_fingerprints()
+        print(f"Downloaded {len(template_entries)} fingerprint templates to {TEMPLATES_DIR}")
+        return True
+    except (OSError, RuntimeError, zipfile.BadZipFile) as error:
+        print(f"Unable to extract fingerprint templates: {error}")
+        return False
 
 
 def find_fingerprint_match():
@@ -85,17 +100,18 @@ def find_fingerprint_match():
         return False
 
     print("Loading files...")
-    folder = "templates"
-    files = os.listdir(os.path.join(folder))
-    for f in files:
-        with open(os.path.join(folder, f), "rb") as file:
+    for template_path in TEMPLATES_DIR.glob('*.dat'):
+        with template_path.open("rb") as file:
             data = file.read()
         finger.send_fpdata(list(data), "char", 2)
 
         i = finger.compare_templates()
         if i == adafruit_fingerprint.OK:
             print("Fingerprint found")
-            threading.Thread(target=submit_attendance, args=(f, )).start()
+            threading.Thread(
+                target=submit_attendance,
+                args=(template_path.name,),
+            ).start()
             return True
         if i == adafruit_fingerprint.NOMATCH:
             pass
