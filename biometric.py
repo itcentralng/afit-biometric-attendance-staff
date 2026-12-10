@@ -48,7 +48,7 @@ def fetch_fingerprints():
     try:
         folder = "templates"
         delete_directory(folder)
-        # Replace with the URL of your Flask endpoint
+        # API URL
         url = f'{API_URL}/biometric/fetch/staff'
 
         # Make a GET request to the Flask endpoint
