@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 
 import requests
-from io import BytesIO
+import shutil
 import zipfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 import threading
 
@@ -44,52 +44,65 @@ def fetch_fingerprints():
     global _last_fingerprint_sync
     url = f'{API_URL}/biometric/fetch/staff'
     _last_fingerprint_sync = time.monotonic()
+    response = None
     try:
         response = requests.get(
             url,
             headers={'Authorization': getserial()},
             timeout=(5, 30),
+            stream=True,
         )
-    except requests.RequestException as error:
-        print(f"Unable to download fingerprint templates: {error}")
-        return False
+        if response.status_code != 200:
+            body = next(response.iter_content(chunk_size=1024), b'')
+            body = body.decode('utf-8', errors='replace').strip()
+            print(
+                f"Unable to download fingerprint templates: HTTP "
+                f"{response.status_code}: {body}"
+            )
+            return False
 
-    if response.status_code != 200:
-        print(
-            f"Unable to download fingerprint templates: HTTP "
-            f"{response.status_code}: {response.text}"
-        )
-        return False
+        with TemporaryFile(dir=TEMPLATES_DIR.parent) as download_file:
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if chunk:
+                    download_file.write(chunk)
+            download_file.seek(0)
 
-    try:
-        with zipfile.ZipFile(BytesIO(response.content), 'r') as zip_file:
-            template_entries = [
-                entry for entry in zip_file.infolist()
-                if not entry.is_dir()
-                and entry.filename.endswith('.dat')
-                and Path(entry.filename).name == entry.filename
-            ]
-            with TemporaryDirectory(dir=TEMPLATES_DIR.parent) as temporary_dir:
-                staging_dir = Path(temporary_dir)
-                for entry in template_entries:
-                    (staging_dir / entry.filename).write_bytes(zip_file.read(entry))
+            with zipfile.ZipFile(download_file, 'r') as zip_file:
+                template_entries = [
+                    entry for entry in zip_file.infolist()
+                    if not entry.is_dir()
+                    and entry.filename.endswith('.dat')
+                    and Path(entry.filename).name == entry.filename
+                ]
+                with TemporaryDirectory(dir=TEMPLATES_DIR.parent) as temporary_dir:
+                    staging_dir = Path(temporary_dir)
+                    for entry in template_entries:
+                        with zip_file.open(entry) as source:
+                            with (staging_dir / entry.filename).open('wb') as target:
+                                shutil.copyfileobj(source, target, length=64 * 1024)
 
-                TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
-                template_names = {entry.filename for entry in template_entries}
-                for staged_file in staging_dir.iterdir():
-                    staged_file.replace(TEMPLATES_DIR / staged_file.name)
-                for existing_file in TEMPLATES_DIR.glob('*.dat'):
-                    if existing_file.name not in template_names:
-                        existing_file.unlink()
+                    TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
+                    template_names = {entry.filename for entry in template_entries}
+                    for staged_file in staging_dir.iterdir():
+                        staged_file.replace(TEMPLATES_DIR / staged_file.name)
+                    for existing_file in TEMPLATES_DIR.glob('*.dat'):
+                        if existing_file.name not in template_names:
+                            existing_file.unlink()
 
         print(
             f"Synchronized {len(template_entries)} active fingerprint templates "
             f"to {TEMPLATES_DIR}"
         )
         return True
+    except requests.RequestException as error:
+        print(f"Unable to download fingerprint templates: {error}")
+        return False
     except (OSError, RuntimeError, zipfile.BadZipFile) as error:
         print(f"Unable to extract fingerprint templates: {error}")
         return False
+    finally:
+        if response is not None:
+            response.close()
 
 
 def refresh_fingerprints_if_due():
