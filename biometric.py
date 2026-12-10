@@ -22,6 +22,8 @@ finger = adafruit_fingerprint.Adafruit_Fingerprint(uart)
 from config import API_URL
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+FINGERPRINT_SYNC_INTERVAL_SECONDS = 300
+_last_fingerprint_sync = time.monotonic()
 
 
 def getserial():
@@ -39,7 +41,9 @@ def getserial():
 
 
 def fetch_fingerprints():
+    global _last_fingerprint_sync
     url = f'{API_URL}/biometric/fetch/staff'
+    _last_fingerprint_sync = time.monotonic()
     try:
         response = requests.get(
             url,
@@ -65,10 +69,6 @@ def fetch_fingerprints():
                 and entry.filename.endswith('.dat')
                 and Path(entry.filename).name == entry.filename
             ]
-            if not template_entries:
-                print("The API returned no fingerprint templates.")
-                return False
-
             with TemporaryDirectory(dir=TEMPLATES_DIR.parent) as temporary_dir:
                 staging_dir = Path(temporary_dir)
                 for entry in template_entries:
@@ -82,19 +82,29 @@ def fetch_fingerprints():
                     if existing_file.name not in template_names:
                         existing_file.unlink()
 
-        print(f"Downloaded {len(template_entries)} fingerprint templates to {TEMPLATES_DIR}")
+        print(
+            f"Synchronized {len(template_entries)} active fingerprint templates "
+            f"to {TEMPLATES_DIR}"
+        )
         return True
     except (OSError, RuntimeError, zipfile.BadZipFile) as error:
         print(f"Unable to extract fingerprint templates: {error}")
         return False
 
 
+def refresh_fingerprints_if_due():
+    if time.monotonic() - _last_fingerprint_sync >= FINGERPRINT_SYNC_INTERVAL_SECONDS:
+        fetch_fingerprints()
+
+
 def find_fingerprint_match():
     """Compares a new fingerprint template to an existing template stored in a file
     This is useful when templates are stored centrally (i.e. in a database)"""
     print("Waiting for finger print...")
-    while finger.get_image() != adafruit_fingerprint.OK:
-        pass
+    while True:
+        if finger.get_image() == adafruit_fingerprint.OK:
+            break
+        refresh_fingerprints_if_due()
     print("Templating...")
     if finger.image_2_tz(1) != adafruit_fingerprint.OK:
         return False
@@ -149,6 +159,7 @@ def submit_attendance(fingerprint):
         print(e)
 
 fetch_fingerprints()
+_last_fingerprint_sync = time.monotonic()
 while True:
     try:
         find_fingerprint_match()
